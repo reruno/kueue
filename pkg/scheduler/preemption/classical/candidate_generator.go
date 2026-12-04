@@ -39,7 +39,28 @@ type CandidateIterator interface {
 	NoCandidateFromOtherQueues() bool
 	NoCandidateForHierarchicalReclaim() bool
 	Reset()
-	Next(borrow bool) (*workload.Info, string)
+	Next(borrow bool) (*workload.Info, string, Segment)
+}
+
+// Segment is the segment of the candidate order in which an iterator found a
+// candidate.
+type Segment struct {
+	// Index is the position of the segment in the order of the iterator.
+	Index int
+	// cq is the ClusterQueue of the candidate, nil for the ClusterQueue of the
+	// preemptor.
+	cq                *schdcache.ClusterQueueSnapshot
+	lca               *schdcache.CohortSnapshot
+	frsNeedPreemption sets.Set[resources.FlavorResource]
+}
+
+// IsValid tells whether a candidate of the segment is still valid in the
+// snapshot as it is now. It does the check that the iterator does on the
+// snapshot when it offers a candidate: a candidate of another ClusterQueue is
+// valid while its ClusterQueue, and each cohort between it and the lca,
+// borrow.
+func (s Segment) IsValid() bool {
+	return s.cq == nil || !isAnyNodeBelowAncestorWithinNominal(s.cq, s.lca, s.frsNeedPreemption)
 }
 
 type candidateIterator struct {
@@ -67,6 +88,8 @@ type candidateElem struct {
 	// candidates above priority threshold cannot be preempted if at the same time
 	// cq would borrow from other queues/cohorts
 	preemptionVariant preemptionVariant
+	// segment is the index of the segment of the candidate in the order.
+	segment int
 }
 
 func WorkloadUsesResources(wl *workload.Info, frsNeedPreemption sets.Set[resources.FlavorResource]) bool {
@@ -131,12 +154,15 @@ func newCandidateIterator(
 	evictedSTCandidates, nonEvictedSTCandidates := splitEvicted(priorityCandidates)
 	evictedSameQueueCandidates, nonEvictedSameQueueCandidates := splitEvicted(sameQueueCandidates)
 	allCandidates := make([]*candidateElem, 0, len(hierarchyCandidates)+len(priorityCandidates)+len(sameQueueCandidates))
-	allCandidates = append(allCandidates, evictedHierarchicalReclaimCandidates...)
-	allCandidates = append(allCandidates, evictedSTCandidates...)
-	allCandidates = append(allCandidates, evictedSameQueueCandidates...)
-	allCandidates = append(allCandidates, nonEvictedHierarchicalReclaimCandidates...)
-	allCandidates = append(allCandidates, nonEvictedSTCandidates...)
-	allCandidates = append(allCandidates, nonEvictedSameQueueCandidates...)
+	for segment, candidates := range [numSegments][]*candidateElem{
+		evictedHierarchicalReclaimCandidates, evictedSTCandidates, evictedSameQueueCandidates,
+		nonEvictedHierarchicalReclaimCandidates, nonEvictedSTCandidates, nonEvictedSameQueueCandidates,
+	} {
+		for _, candidate := range candidates {
+			candidate.segment = segment
+		}
+		allCandidates = append(allCandidates, candidates...)
+	}
 	return &candidateIterator{
 		runIndex:                          0,
 		frsNeedPreemption:                 frsNeedPreemption,
@@ -149,33 +175,37 @@ func newCandidateIterator(
 }
 
 // Next allows to iterate over the ordered sequence of candidates, with the reason
-// for eviction returned together with a candidate.
-func (c *candidateIterator) Next(borrow bool) (*workload.Info, string) {
+// for eviction and the segment returned together with a candidate.
+func (c *candidateIterator) Next(borrow bool) (*workload.Info, string, Segment) {
 	if c.runIndex >= len(c.candidates) {
-		return nil, ""
+		return nil, "", Segment{}
 	}
 	candidate := c.candidates[c.runIndex]
 	c.runIndex++
-	if !c.candidateIsValid(candidate, borrow) {
+	segment := c.segment(candidate)
+	if !c.candidateIsValid(candidate, segment, borrow) {
 		return c.Next(borrow)
 	}
-	return candidate.wl, candidate.preemptionVariant.PreemptionReason()
+	return candidate.wl, candidate.preemptionVariant.PreemptionReason(), segment
+}
+
+// segment returns the segment of the candidate.
+func (c *candidateIterator) segment(candidate *candidateElem) Segment {
+	segment := Segment{Index: candidate.segment, lca: candidate.lca, frsNeedPreemption: c.frsNeedPreemption}
+	if c.hierarchicalReclaimCtx.Cq.Name != candidate.wl.ClusterQueue {
+		segment.cq = c.snapshot.ClusterQueue(candidate.wl.ClusterQueue)
+	}
+	return segment
 }
 
 // candidateIsValid checks if candidate is valid,
 // as eg. some candidates can only be considered without borrowing
 // Also, preemption of candidates might invalidate other candidates
-func (c *candidateIterator) candidateIsValid(candidate *candidateElem, borrow bool) bool {
-	if c.hierarchicalReclaimCtx.Cq.Name == candidate.wl.ClusterQueue {
-		return true
-	}
+func (c *candidateIterator) candidateIsValid(candidate *candidateElem, segment Segment, borrow bool) bool {
 	if borrow && candidate.preemptionVariant == ReclaimWithoutBorrowing {
 		return false
 	}
-	cq := c.snapshot.ClusterQueue(candidate.wl.ClusterQueue)
-	// The candidate cannot be preempted once its ClusterQueue, or a cohort
-	// between it and the lca, is back within its nominal quota.
-	return !isAnyNodeBelowAncestorWithinNominal(cq, candidate.lca, c.frsNeedPreemption)
+	return segment.IsValid()
 }
 
 // isAnyNodeBelowAncestorWithinNominal tells whether cq, or a cohort between cq

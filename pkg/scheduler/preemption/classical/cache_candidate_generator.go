@@ -181,25 +181,25 @@ func newCacheCandidateIterator(
 	}
 }
 
-func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
+func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string, Segment) {
 	for c.segmentIndex < numSegments {
-		if wl, variant, ok := c.nextFromSegment(c.segments[c.segmentIndex], borrow); ok {
-			return wl, variant.PreemptionReason()
+		if wl, variant, b := c.nextFromSegment(c.segments[c.segmentIndex], borrow); b != nil {
+			return wl, variant.PreemptionReason(), c.segment(b)
 		}
 		c.segmentIndex++
 	}
-	return nil, ""
+	return nil, "", Segment{}
 }
 
-// nextFromSegment returns the next valid candidate from a single segment, merging
-// the segment's per-CQ buckets on the fly. It selects the current minimum bucket
-// head by CandidatesOrdering, scanning the buckets on each pop.
+// nextFromSegment returns the next valid candidate from a single segment and its
+// bucket, merging the segment's per-CQ buckets on the fly. It selects the current
+// minimum bucket head by CandidatesOrdering, scanning the buckets on each pop.
 //
 // TODO: each pop costs O(K), where K is the number of candidate ClusterQueues, so
 // merging a segment is O(K×L) over its L candidates. Candidates are usually few, so
 // this simple scan is enough; if needed we may later heap or merge-sort the bucket
 // tops to lower the per-pop cost.
-func (c *cacheCandidateIterator) nextFromSegment(buckets []*bucket, borrow bool) (*workload.Info, preemptionVariant, bool) {
+func (c *cacheCandidateIterator) nextFromSegment(buckets []*bucket, borrow bool) (*workload.Info, preemptionVariant, *bucket) {
 	var bestBucket *bucket
 	var bestVariant preemptionVariant
 	for _, b := range buckets {
@@ -213,11 +213,11 @@ func (c *cacheCandidateIterator) nextFromSegment(buckets []*bucket, borrow bool)
 		}
 	}
 	if bestBucket == nil {
-		return nil, Never, false
+		return nil, Never, nil
 	}
 	wl := bestBucket.top()
 	bestBucket.advance()
-	return wl, bestVariant, true
+	return wl, bestVariant, bestBucket
 }
 
 // advanceToEligible skips candidates that cannot be returned in the current run
@@ -229,7 +229,7 @@ func (c *cacheCandidateIterator) advanceToEligible(b *bucket, borrow bool) (pree
 	// Whole-bucket pruning: once a target CQ (or a node on its path up
 	// to the lca) is back within nominal, none of its remaining
 	// candidates can be preempted, so drop the entire bucket.
-	if !b.isSameQueue && isAnyNodeBelowAncestorWithinNominal(b.cq, b.lca, c.frsNeedPreemption) {
+	if !c.segment(b).IsValid() {
 		b.drain()
 		return Never, false
 	}
@@ -247,6 +247,16 @@ func (c *cacheCandidateIterator) advanceToEligible(b *bucket, borrow bool) (pree
 		b.advance()
 	}
 	return Never, false
+}
+
+// segment returns the segment of the candidates of the bucket, in the segment
+// that the iterator consumes now.
+func (c *cacheCandidateIterator) segment(b *bucket) Segment {
+	segment := Segment{Index: c.segmentIndex, lca: b.lca, frsNeedPreemption: c.frsNeedPreemption}
+	if !b.isSameQueue {
+		segment.cq = b.cq
+	}
+	return segment
 }
 
 func (c *cacheCandidateIterator) Reset() {

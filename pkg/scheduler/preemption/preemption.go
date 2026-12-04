@@ -105,6 +105,9 @@ type PreemptionStrategy struct {
 	// If nil, any target set that fits is valid. It returns whether the target set is valid
 	// and an optional failure reason.
 	verify func(targets []*Target) (bool, string)
+	// bands splits the candidates into bands for partial preemption. If nil,
+	// partial preemption shrinks all the candidates before it evicts any of them.
+	bands *bandOrder
 	// targetsByKey indexes candidates yielded via Candidates() by their workload key.
 	targetsByKey map[workload.Reference]*Target
 }
@@ -116,6 +119,12 @@ type strategyOption func(*PreemptionStrategy)
 func withVerify(verify func(targets []*Target) (bool, string)) strategyOption {
 	return func(ps *PreemptionStrategy) {
 		ps.verify = verify
+	}
+}
+
+func withBands(bands *bandOrder) strategyOption {
+	return func(ps *PreemptionStrategy) {
+		ps.bands = bands
 	}
 }
 
@@ -237,10 +246,10 @@ type preemptionCtx struct {
 	frsNeedPreemption        sets.Set[resources.FlavorResource]
 	configurableEvaluator    *configurable.PreemptionEvaluator
 	nodeFeasibilityEvaluator simulator.NodeFeasibilityEvaluator
-	// shrinkingPlan is the plan whose shrink pass is walking the candidates of
-	// a strategy right now, nil otherwise. A candidate that the strategy offers
-	// to that pass is not evicted: it shrinks, or stays as it is if it cannot
-	// shrink.
+	// shrinkingPlan is the plan whose shrink pass or band pass is walking the
+	// candidates of a strategy right now, nil otherwise. A candidate that the
+	// strategy offers to that pass is not evicted when the strategy offers it:
+	// it shrinks, or stays as it is if it cannot shrink.
 	shrinkingPlan *partialPlan
 }
 
@@ -683,6 +692,19 @@ func (p *Preemptor) getTargets(ctx context.Context, strategies iter.Seq[Preempti
 // searchTargets restores the snapshot before returning. A nil plan uses the
 // original whole-eviction algorithm.
 func (ps *PreemptionStrategy) searchTargets(ctx context.Context, plan *partialPlan) []*Target {
+	if plan != nil && ps.bands != nil {
+		if planned := plan.bandPass(ctx); planned != nil {
+			return planned
+		}
+		if plan.done {
+			// No victim can shrink: search without partial preemption.
+			plan = nil
+		} else {
+			// The bands do not help. Search as without them, with a plan that
+			// does not remember the victims of the bands.
+			plan = newPartialPlan(*ps)
+		}
+	}
 	if planned := plan.shrinkPass(ctx); planned != nil {
 		return planned
 	}

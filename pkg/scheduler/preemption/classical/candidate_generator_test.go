@@ -73,7 +73,7 @@ func segmentBucket(sortedWorkloads []*workload.Info, advantage bool) *bucket {
 func drainIter(it *cacheCandidateIterator, borrow bool) []string {
 	var got []string
 	for {
-		wl, _ := it.Next(borrow)
+		wl, _, _ := it.Next(borrow)
 		if wl == nil {
 			break
 		}

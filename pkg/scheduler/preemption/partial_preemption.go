@@ -129,6 +129,10 @@ func (v *victim) shrunk() int32 {
 //
 // Then it fills back what the workload does not need, starting with what
 // disrupts the victims most (fillBack).
+//
+// A strategy with bands uses bandPass in place of the two steps: the plan takes
+// from the candidates band by band, so a higher band shrinks only when the
+// lower bands are evicted.
 type partialPlan struct {
 	strategy PreemptionStrategy
 	// victims are the memorized candidates, in the order in which the strategy
@@ -139,6 +143,9 @@ type partialPlan struct {
 	byKey map[workload.Reference]*victim
 	// done tells that the plan has nothing to try: no victim can shrink.
 	done bool
+	// reoffer tells that bandPass asks the strategy to choose its last
+	// candidate again.
+	reoffer bool
 }
 
 // newPartialPlan returns the plan for the strategy, nil if the PartialPreemption
@@ -173,6 +180,150 @@ func (p *partialPlan) shrinkPass(ctx context.Context) []*Target {
 		return nil
 	}
 	return p.buildTargets(ctx)
+}
+
+// bandKey identifies a band: a run of consecutive candidates of a strategy that
+// partial preemption takes from before the candidates that follow them. Each
+// strategy fills the fields that its order uses.
+type bandKey struct {
+	// segment is the segment of the classical candidate iterator. It is -1 for
+	// the candidates of PreemptionConfig rules.
+	segment int
+	// clusterQueue is the ClusterQueue of a Fair Sharing candidate.
+	clusterQueue kueue.ClusterQueueReference
+	priority     int64
+}
+
+// bandOrder splits the candidates of a strategy into bands for bandPass.
+type bandOrder struct {
+	// band returns the band of a candidate.
+	band func(*Target) bandKey
+	// isValid tells whether the strategy may still take from a candidate that
+	// it offered, in the snapshot as it is now, with the candidate whole in it.
+	isValid func(*Target) bool
+	// reoffers tells whether the strategy chooses a candidate again when the
+	// plan asks for it (see reofferRequested). A strategy whose order changes
+	// with the snapshot needs it: it chose the candidate before the evictions
+	// of a band. If nil, the strategy never chooses a candidate again.
+	reoffers func(*Target) bool
+}
+
+// bandPass walks the candidates once and takes from them band by band. It
+// returns the targets that make the workload fit, and nil if there are none.
+// If no victim can shrink, it returns nil and sets done: the search without
+// partial preemption finds the targets then. It leaves the snapshot as it
+// found it.
+//
+// Each candidate keeps the least it can without a new eviction, as in the
+// shrink pass, until the workload fits. When a band is complete and the
+// workload does not fit, the pass evicts the members of the band (evictBand).
+// An evicted band stays evicted, and the pass goes on with the next band. So
+// the pass takes from a band only when the earlier bands give all they can.
+//
+// The preemptions that are already in progress count in every band. So once
+// the workload fits, the pass walks the remaining candidates to find them, and
+// fillBack gives back what they make free.
+func (p *partialPlan) bandPass(ctx context.Context) []*Target {
+	defer p.restore()
+	p.strategy.pCtx.shrinkingPlan = p
+	var band []*victim
+	var key bandKey
+	fits := false
+	for candidate := range p.strategy.candidates {
+		v := p.observe(candidate)
+		if fits {
+			p.setKeep(v, v.inProgress())
+			continue
+		}
+		next := p.strategy.bands.band(candidate)
+		if len(band) > 0 && next != key {
+			// v opens the next band. Put it back, so that only the members of
+			// the complete band are evicted.
+			p.setKeep(v, v.inProgress())
+			if fits = p.evictBand(ctx, band); fits {
+				continue
+			}
+			band = nil
+			// The strategy chose v before the evictions. Let it choose again
+			// in the snapshot as it is now. It removes the candidate from the
+			// snapshot again, so v must be whole in it.
+			if reoffers := p.strategy.bands.reoffers; reoffers != nil && reoffers(candidate) && v.keep == keepAll {
+				p.reoffer = true
+				continue
+			}
+			// The evictions can bring the ClusterQueue of v back within its
+			// nominal quota.
+			if !p.strategy.bands.isValid(candidate) {
+				continue
+			}
+		}
+		key = next
+		band = append(band, v)
+		p.setKeep(v, v.shrunk())
+		fits = p.fits(ctx)
+	}
+	p.strategy.pCtx.shrinkingPlan = nil
+	if !slices.ContainsFunc(p.victims, (*victim).canShrink) {
+		p.done = true
+		return nil
+	}
+	if !fits && !p.evictBand(ctx, band) {
+		return nil
+	}
+	return p.buildTargets(ctx)
+}
+
+// reofferRequested tells whether bandPass asks the strategy to choose the
+// candidate that it offered last again, and clears the request. The strategy
+// puts the candidate back and chooses again in the snapshot as it is now. A
+// nil plan asks for nothing.
+func (p *partialPlan) reofferRequested() bool {
+	if p == nil || !p.reoffer {
+		return false
+	}
+	p.reoffer = false
+	return true
+}
+
+// evictBand evicts the members of a complete band one at a time, in the order
+// in which the strategy offered them, until the workload fits. It tells whether
+// the workload fits.
+//
+// The strategy checked each member when it offered it, while the earlier
+// members only shrank. An eviction can bring a ClusterQueue back within its
+// nominal quota, and then the other members of that ClusterQueue are no
+// longer valid victims. So evictBand checks each member again before it evicts
+// it, and after each eviction it checks the members that follow.
+func (p *partialPlan) evictBand(ctx context.Context, band []*victim) bool {
+	for i, v := range band {
+		// A victim that keeps nothing gives all it has already.
+		if v.keep == keepNone || !p.keepIfValid(v, keepNone) {
+			continue
+		}
+		for _, later := range band[i+1:] {
+			if later.keep != keepNone {
+				p.keepIfValid(later, later.keep)
+			}
+		}
+		if p.fits(ctx) {
+			return true
+		}
+	}
+	return false
+}
+
+// keepIfValid sets what the victim keeps: the given count if the strategy still
+// finds it a valid victim, and what it keeps without a new preemption
+// otherwise. It tells whether the victim is valid. The strategy checks the victim as a whole, as
+// it checks a candidate before it offers it.
+func (p *partialPlan) keepIfValid(v *victim, keep int32) bool {
+	p.setKeep(v, keepAll)
+	valid := p.strategy.bands.isValid(v.target)
+	if !valid {
+		keep = v.inProgress()
+	}
+	p.setKeep(v, keep)
+	return valid
 }
 
 // walkOrder returns a copy of the candidates that the search without partial

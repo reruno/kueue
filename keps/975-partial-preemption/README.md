@@ -27,6 +27,11 @@
     - [Issuing preemptions](#issuing-preemptions)
     - [No-fit behavior](#no-fit-behavior)
     - [Example](#example)
+    - [Priority order](#priority-order)
+      - [Bands](#bands)
+      - [Steps of priority order](#steps-of-priority-order)
+      - [Example of priority order](#example-of-priority-order)
+      - [Interactions, risks and open points of priority order](#interactions-risks-and-open-points-of-priority-order)
   - [Shrinking the PodSet](#shrinking-the-podset)
   - [Growing back](#growing-back)
   - [Validation](#validation)
@@ -561,6 +566,98 @@ When quota later becomes available, `H1` may grow back. Alpha does not guarantee
 will preserve `L2`'s lower-priority allocation: `H1` can reclaim quota currently used by `L2`, which
 may then be preempted or shrunk. Preventing this priority-driven quota oscillation is deferred to
 Beta.
+
+#### Priority order
+
+Enable the `PartialPreemptionPriorityOrder` feature gate to get priority order:
+partial preemption takes from the candidates band by band.
+The gate is Alpha in v0.22, disabled by default, and depends on `PartialPreemption`.
+With the gate off, partial preemption uses the shrink and evict passes above, without a change.
+
+A band is a run of consecutive candidates in the existing order with the same key.
+Kueue shrinks the victims of a band, and evicts them if that is not enough, before it takes from the next band.
+So a victim of a higher priority shrinks only when the victims of the lower priorities give all they can.
+
+##### Bands
+
+| Candidates | Band key |
+|---|---|
+| Classical preemption | The candidate group and the effective priority |
+| Fair Sharing | The ClusterQueue and the effective priority, in the order of the shares |
+| `PreemptionConfig` rules | One band, after all the other candidates |
+
+The classical candidate groups are the groups of the existing order.
+The already evicted candidates come first, then the other candidates.
+In each of the two, the order is: reclaim with a hierarchical advantage, the other ClusterQueues, and the preemptor's ClusterQueue.
+The existing order takes all the candidates of a group before the next group, so a band never mixes two groups.
+
+##### Steps of priority order
+
+Kueue finds the targets in one walk over the candidates:
+
+1. Kueue walks the candidates in the existing order.
+   As in whole eviction, Kueue picks each next candidate with the quota usage after the earlier takes.
+2. Each candidate keeps the least it can without a new eviction: its floor if it can shrink,
+   and otherwise what a preemption in progress leaves it.
+3. When the next candidate opens a new band and the preemptor does not fit, Kueue evicts the victims
+   of the complete band one at a time, in the order, until the preemptor fits.
+4. An evicted band stays evicted, and Kueue goes on with the next band.
+   For Fair Sharing, the evictions change the shares, so Kueue picks the next candidate again.
+5. When the preemptor fits, Kueue takes nothing more.
+   The preemptions in progress of the remaining candidates still count.
+6. Fill-back runs as for the shrink and evict passes.
+   So a victim of an earlier band that the preemptor does not need comes back.
+
+An eviction can make a later victim of the same band invalid.
+For example, it brings the victim's ClusterQueue back within its nominal quota, or Fair Sharing no longer allows the take.
+Before Kueue evicts a victim, it checks the victim again with the check that picks the candidates.
+After each eviction, it checks the later victims of the band again.
+An invalid victim keeps what it has without a new preemption.
+
+Kueue falls back in two cases:
+
+- If no victim can shrink, Kueue uses the whole-eviction planner.
+- If priority order finds no target set that fits, or Fair Sharing rejects the final targets
+  (`FairSharingVerifyFinalTargets`), Kueue runs the shrink and evict passes.
+
+So priority order is a preference, not a guarantee.
+
+##### Example of priority order
+
+For the candidates of the [Example](#example), with `L2` at 2 units of quota and `L1` the newest
+candidate, the bands are `{L1, L2}` and `{H1}`:
+
+| | Shrink and evict passes | Priority order |
+|---|---|---|
+| Takes | `L1` and `H1` shrink to 2 (4 units). `L1` is evicted (6 units). Fill-back raises `H1` to 3. | `L1` shrinks to 2 (2 units). `H1` opens the next band: `L1` is evicted (4 units), then `L2` (6 units). |
+| Result | `L1` evicted, `H1` at 3 | `L1` and `L2` evicted, `H1` whole |
+| Disruption | 1 eviction, and 1 shrink of the higher priority | 2 evictions of the lower priority |
+
+Priority order can evict where the shrink and evict passes only shrink.
+This is the intended trade: the lower priority gives more, so that the higher priority keeps running.
+
+##### Interactions, risks and open points of priority order
+
+- `AdmissionFairSharing`: the order compares the LocalQueue usage before the priority.
+  So a higher priority of a LocalQueue with more usage can give before a lower priority of another LocalQueue.
+- `PriorityBoost`: the bands use the effective priority.
+- Admins may see more evictions than with the shrink and evict passes, as in the example.
+  The docs show the trade, and admins choose it with the gate.
+- Admins may expect a guarantee. The docs say that priority order is a preference.
+  The fallback walks the candidates up to two more times.
+- Before Beta, decide whether priority order replaces the shrink and evict passes, and whether it keeps the fallback.
+- Before Beta, decide how much a Fair Sharing victim shrinks in a band.
+  Kueue checks the take at the floor or the eviction, but Fair Sharing can allow a smaller shrink and refuse the shrink to the floor.
+  Then Kueue leaves the victim whole and takes from the next band.
+
+Alternatives that priority order does not take:
+
+- Plan the bands from one discovery walk with every victim shrunk, then replay them.
+  The replay does not check the victims again, so it can take from a ClusterQueue that an earlier
+  eviction brought back within its nominal quota.
+- Run the shrink and evict passes for each band in turn. That walks the candidates once for each band.
+- Make all Fair Sharing candidates one band. Then a higher priority of a ClusterQueue shrinks
+  together with its lower priority. If reviewers prefer the smaller change, it can be the first step.
 
 ### Shrinking the PodSet
 

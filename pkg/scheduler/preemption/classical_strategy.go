@@ -20,17 +20,20 @@ import (
 	"context"
 	"iter"
 
+	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/classical"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
+	"sigs.k8s.io/kueue/pkg/util/priority"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 type candidateIterator interface {
 	Reset()
-	Next(borrow bool) (candidate *workload.Info, evictReason string)
+	Next(borrow bool) (candidate *workload.Info, evictReason string, segment classical.Segment)
 }
 
 // classicalPreemptionStrategy implements a heuristic to find a minimal set of Workloads
@@ -56,6 +59,12 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 		preemptor.clock,
 		policy.CandidatesOrdering,
 	)
+	var bands *classicalBands
+	var strategyOpts []strategyOption
+	if features.Enabled(features.PartialPreemptionPriorityOrder) {
+		bands = &classicalBands{log: log, segments: make(map[workload.Reference]classical.Segment)}
+		strategyOpts = append(strategyOpts, withBands(&bandOrder{band: bands.band, isValid: bands.isValid}))
+	}
 	var attemptPossibleOpts []preemptionAttemptOpts
 	borrowWithinCohortForbidden, _ := classical.IsBorrowingWithinCohortForbidden(preemptionCtx.preemptorCQ)
 	// We have three types of candidates:
@@ -86,7 +95,7 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 		for _, opts := range attemptPossibleOpts {
 			allowBorrowing := opts.borrowing
 			candidateIter := func(yieldCandidate func(*Target) bool) {
-				cont := iterateOverCandidates(ctx, preemptionCtx, candidatesGenerator, allowBorrowing, yieldCandidate)
+				cont := iterateOverCandidates(ctx, preemptionCtx, candidatesGenerator, allowBorrowing, bands, yieldCandidate)
 				if cont && features.Enabled(features.ConfigurablePreemptions) {
 					preemptionCtx.configurableEvaluator.FindCandidates(
 						preemptionCtx.snapshot,
@@ -96,11 +105,54 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 					)
 				}
 			}
-			if !yieldStrategy(newPreemptionStrategy(candidateIter, allowBorrowing, preemptionCtx)) {
+			if !yieldStrategy(newPreemptionStrategy(candidateIter, allowBorrowing, preemptionCtx, strategyOpts...)) {
 				return
 			}
 		}
 	}
+}
+
+// classicalBands splits the classical candidates into bands for partial
+// preemption.
+//
+// The band of a candidate is its segment in the candidate iterator and its
+// priority. The iterator sorts each segment by CandidatesOrdering, so in a
+// band the order of the candidates comes from the admission time and the UID.
+// The Target does not tell the segment: its Reason is the same for a candidate
+// with a hierarchical advantage and for a priority candidate that may only be
+// preempted without borrowing. So the iterator gives the segment of each
+// candidate, and a band never mixes two segments. The band does not use the
+// LocalQueue usage of Admission Fair Sharing: it would put each LocalQueue into
+// a band of its own.
+type classicalBands struct {
+	log logr.Logger
+	// segments are the segments of the candidates that the iterator offered.
+	segments map[workload.Reference]classical.Segment
+}
+
+// remember records the segment of a candidate that the iterator offered. It
+// does nothing if b is nil.
+func (b *classicalBands) remember(wl *workload.Info, segment classical.Segment) {
+	if b == nil {
+		return
+	}
+	b.segments[workload.Key(wl.Obj)] = segment
+}
+
+// band returns the band of the candidate. The candidates of PreemptionConfig
+// rules come after the iterator, in one band.
+func (b *classicalBands) band(t *Target) bandKey {
+	if t.Reason == kueue.ConfigurablePreemptionReason {
+		return bandKey{segment: -1}
+	}
+	return bandKey{segment: b.segments[workload.Key(t.WorkloadInfo.Obj)].Index, priority: priority.EffectivePriority(b.log, t.WorkloadInfo.Obj)}
+}
+
+// isValid tells whether the candidate is still valid in the snapshot as it is
+// now, with the check of the iterator. A rule of a PreemptionConfig selects its
+// candidates, so they are always valid.
+func (b *classicalBands) isValid(t *Target) bool {
+	return t.Reason == kueue.ConfigurablePreemptionReason || b.segments[workload.Key(t.WorkloadInfo.Obj)].IsValid()
 }
 
 func iterateOverCandidates(
@@ -108,11 +160,13 @@ func iterateOverCandidates(
 	preemptionCtx *preemptionCtx,
 	iterator candidateIterator,
 	allowBorrowing bool,
+	bands *classicalBands,
 	yield func(*Target) bool,
 ) (cont bool) {
 	yield = policy.YieldFromSnapshot(preemptionCtx.snapshot, yield)
 	iterator.Reset()
-	for candidateWl, reason := iterator.Next(allowBorrowing); candidateWl != nil; candidateWl, reason = iterator.Next(allowBorrowing) {
+	for candidateWl, reason, segment := iterator.Next(allowBorrowing); candidateWl != nil; candidateWl, reason, segment = iterator.Next(allowBorrowing) {
+		bands.remember(candidateWl, segment)
 		candidate := &Target{
 			WorkloadInfo: candidateWl,
 			Reason:       reason,

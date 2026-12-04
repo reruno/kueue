@@ -45,6 +45,14 @@ func (t *TargetClusterQueue) PopWorkload() *workload.Info {
 	return head
 }
 
+// PushWorkload puts back a workload that PopWorkload returned, so that the
+// next PopWorkload of the ClusterQueue returns it again.
+func (t *TargetClusterQueue) PushWorkload(wl *workload.Info) {
+	cqt := t.ordering.clusterQueueToTarget
+	cqName := t.targetCq.GetName()
+	cqt[cqName] = append([]*workload.Info{wl}, cqt[cqName]...)
+}
+
 func (t *TargetClusterQueue) HasWorkload() bool {
 	return t.ordering.hasWorkload(t.targetCq)
 }
