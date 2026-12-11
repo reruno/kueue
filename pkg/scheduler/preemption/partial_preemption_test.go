@@ -634,7 +634,12 @@ func TestPartialPlan(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.partialPreemption)
+			// The cases check the shrink and evict passes, with a strategy
+			// without bands.
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.PartialPreemption:              tc.partialPreemption,
+				features.PartialPreemptionPriorityOrder: false,
+			})
 			fixture := newPlanFixture(t, nil, []*kueue.ClusterQueue{partialPreemptionClusterQueue(tc.quota)},
 				append(tc.candidates, tc.others...),
 				utiltestingapi.MakeWorkload("in", "").Request(corev1.ResourceCPU, tc.incomingCPU).Obj())
@@ -1541,7 +1546,8 @@ func TestPartialPreemption(t *testing.T) {
 		},
 		"priority order on: without a victim that can shrink, the search is as without partial preemption": {
 			// The search without partial preemption evicts all four victims, and
-			// then fills back fixed-1. Its fill-back reorders the targets.
+			// then fills back fixed-1. Its fill-back reorders the targets, so it
+			// returns the same targets in another order.
 			featureGates: map[featuregate.Feature]bool{
 				features.PartialPreemption:              true,
 				features.PartialPreemptionPriorityOrder: true,
@@ -1554,7 +1560,54 @@ func TestPartialPreemption(t *testing.T) {
 				fixed("fixed-4", 3).Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1000).Request(corev1.ResourceCPU, "9").Obj(),
-			wantTargets: []planTarget{evict("fixed-4"), evict("fixed-2"), evict("fixed-3")},
+			wantTargets: []planTarget{evict("fixed-2"), evict("fixed-3"), evict("fixed-4")},
+		},
+		"priority order off: the workload fits without a preemption, and the first victim is evicted": {
+			// The search without partial preemption evicts at least one victim.
+			featureGates:  map[featuregate.Feature]bool{features.PartialPreemption: true},
+			clusterQueues: []*kueue.ClusterQueue{partialPreemptionClusterQueue("10")},
+			admitted:      []*kueue.Workload{fixed("fixed-1", 3).Obj()},
+			incoming:      utiltestingapi.MakeWorkload("in", "").Priority(1000).Request(corev1.ResourceCPU, "5").Obj(),
+			wantTargets:   []planTarget{evict("fixed-1")},
+		},
+		"priority order on: the workload fits without a preemption, and the first victim is evicted": {
+			// As in the search without partial preemption, the fill-back does not
+			// give back the eviction that made the workload fit.
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption:              true,
+				features.PartialPreemptionPriorityOrder: true,
+			},
+			clusterQueues: []*kueue.ClusterQueue{partialPreemptionClusterQueue("10")},
+			admitted:      []*kueue.Workload{fixed("fixed-1", 3).Obj()},
+			incoming:      utiltestingapi.MakeWorkload("in", "").Priority(1000).Request(corev1.ResourceCPU, "5").Obj(),
+			wantTargets:   []planTarget{evict("fixed-1")},
+		},
+		"priority order off: a victim that cannot shrink stays whole while a victim of its priority shrinks": {
+			// fixed comes before low in the order. Shrinking low frees 4 CPUs.
+			featureGates:  map[featuregate.Feature]bool{features.PartialPreemption: true},
+			clusterQueues: []*kueue.ClusterQueue{partialPreemptionClusterQueue("10")},
+			admitted: []*kueue.Workload{
+				fixed("fixed", 4).Obj(),
+				shrinkable("low", 6, 2).Obj(),
+			},
+			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1000).Request(corev1.ResourceCPU, "4").Obj(),
+			wantTargets: []planTarget{shrink("low", 2)},
+		},
+		"priority order on: a victim that cannot shrink stays whole while a later victim of its band shrinks": {
+			// fixed comes before low in the order, and its eviction is enough.
+			// But low is in the same band and can shrink, so the band shrinks
+			// before it evicts anything: low frees 4 CPUs, and fixed stays whole.
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption:              true,
+				features.PartialPreemptionPriorityOrder: true,
+			},
+			clusterQueues: []*kueue.ClusterQueue{partialPreemptionClusterQueue("10")},
+			admitted: []*kueue.Workload{
+				fixed("fixed", 4).Obj(),
+				shrinkable("low", 6, 2).Obj(),
+			},
+			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1000).Request(corev1.ResourceCPU, "4").Obj(),
+			wantTargets: []planTarget{shrink("low", 2)},
 		},
 		"priority order off: an eviction leaves a later victim of its ClusterQueue whole": {
 			// The workload needs 8 CPUs. b and c each borrow 4 CPUs. The eviction
@@ -1659,7 +1712,10 @@ func TestPartialPreemption(t *testing.T) {
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1000).Request(corev1.ResourceCPU, "3").Obj(),
 			wantTargets: []planTarget{shrink("c-low", 2), shrink("c-high", 3)},
 		},
-		"priority order on, fair sharing: the low priority is evicted before the high priority shrinks": {
+		"priority order on, fair sharing: both priorities of another ClusterQueue shrink in the borrowed band": {
+			// c-low and c-high are in another ClusterQueue, so they are in the
+			// borrowed band, whatever their priority. The band shrinks both
+			// before it evicts anything.
 			featureGates: map[featuregate.Feature]bool{
 				features.PartialPreemption:              true,
 				features.PartialPreemptionPriorityOrder: true,
@@ -1671,7 +1727,7 @@ func TestPartialPreemption(t *testing.T) {
 				shrinkableIn("c", "c-high", 4, 2, now).Priority(500).Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1000).Request(corev1.ResourceCPU, "3").Obj(),
-			wantTargets: []planTarget{evict("c-low")},
+			wantTargets: []planTarget{shrink("c-low", 2), shrink("c-high", 3)},
 		},
 		"priority order off, fair sharing: the high priority of the ClusterQueue with the highest share shrinks": {
 			// c borrows 7 CPUs and b borrows 3 CPUs. The workload needs 7 CPUs.
@@ -1686,11 +1742,11 @@ func TestPartialPreemption(t *testing.T) {
 			incoming:      utiltestingapi.MakeWorkload("in", "").Priority(1000).Request(corev1.ResourceCPU, "7").Obj(),
 			wantTargets:   []planTarget{evict("c-low"), shrink("c-high", 1)},
 		},
-		"priority order on, fair sharing: after the eviction of a band, the share order chooses the next band again": {
-			// The shrink of c-low leaves c with the highest share, so the
-			// iterator offers c-high next. The eviction of c-low brings the
-			// share of c below the share of b. So the next band is b-1, not
-			// c-high.
+		"priority order on, fair sharing: the borrowed band shrinks all its members, then evicts in the order of the walk": {
+			// c-low, c-high and b-1 are in the borrowed band. Their shrinks free
+			// only 3 CPUs, so the band evicts c-low, the first in the walk. The
+			// fill-back then gives back the shrinks from the last in the walk:
+			// b-1 stays whole, and c-high keeps only 1 Pod.
 			featureGates: map[featuregate.Feature]bool{
 				features.PartialPreemption:              true,
 				features.PartialPreemptionPriorityOrder: true,
@@ -1699,7 +1755,7 @@ func TestPartialPreemption(t *testing.T) {
 			clusterQueues: cohortClusterQueues(cohortPreemption, "a=10", "b=1", "c=1"),
 			admitted:      reofferWorkloads(now),
 			incoming:      utiltestingapi.MakeWorkload("in", "").Priority(1000).Request(corev1.ResourceCPU, "7").Obj(),
-			wantTargets:   []planTarget{evict("c-low"), shrink("b-1", 3)},
+			wantTargets:   []planTarget{evict("c-low"), shrink("c-high", 1)},
 		},
 		"priority order off, fair sharing: the team with the higher weighted share gives first": {
 			// b borrows 5 CPUs with a weight of 10, and c borrows 4 CPUs with a
@@ -1787,11 +1843,10 @@ func TestPartialPreemption(t *testing.T) {
 			incoming:      utiltestingapi.MakeWorkload("in", "").Priority(1000).Request(corev1.ResourceCPU, "4").Obj(),
 			wantTargets:   []planTarget{evict("a-own"), shrink("c-low", 3), shrink("c-high", 1)},
 		},
-		"priority order on, fair sharing: the verification rejects the bands, and the search without them finds the targets": {
-			// The bands evict a-own and then c-low. The fill-back gives back
-			// a-own, so the share of a goes up, and the eviction of c-low is no
-			// longer fair. The verification rejects it. The search without bands
-			// finds the same targets as with the gate off.
+		"priority order on, fair sharing: the preemptor's own victim is evicted, and the borrowed band shrinks": {
+			// a-own is in a band of the preemptor's ClusterQueue. c-low and
+			// c-high are in the borrowed band, so both shrink, and neither is
+			// evicted. The verification accepts the targets.
 			featureGates: map[featuregate.Feature]bool{
 				features.PartialPreemption:              true,
 				features.PartialPreemptionPriorityOrder: true,
@@ -1856,6 +1911,61 @@ func TestPartialPreemption(t *testing.T) {
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1000).Request(corev1.ResourceCPU, "6").Obj(),
 			wantTargets: []planTarget{evict("c-1")},
+		},
+		"priority order on, fair sharing: the candidates of other ClusterQueues shrink in one band": {
+			// The workload needs 2 of the 4 CPUs that b and c borrow. b-1 and c-1
+			// can release one Pod each. They are in different ClusterQueues, but
+			// both are borrowed quota, so they are in one band: both shrink, and
+			// neither is evicted.
+			//
+			//   a [4]  ....        <- in: 2 CPUs
+			//   b [3]  BBBB b
+			//   c [3]  CCCC c
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption:              true,
+				features.PartialPreemptionPriorityOrder: true,
+			},
+			fairSharing: []*config.FairSharing{defaultStrategies, initialShare},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "4").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("b").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "3").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("c").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "3").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+			},
+			admitted: []*kueue.Workload{
+				shrinkableIn("b", "b-1", 5, 4, now).Obj(),
+				shrinkableIn("c", "c-1", 5, 4, now).Obj(),
+			},
+			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "2").Obj(),
+			wantTargets: []planTarget{shrink("b-1", 4), shrink("c-1", 4)},
+		},
+		"priority order on, fair sharing: in the preemptor's ClusterQueue, the low priority is evicted before the high priority shrinks": {
+			// The workload needs 4 CPUs of its own ClusterQueue. The shrink of low
+			// frees only 2, so its band is evicted before high, of a higher
+			// priority, shrinks.
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption:              true,
+				features.PartialPreemptionPriorityOrder: true,
+			},
+			fairSharing:   []*config.FairSharing{defaultStrategies, initialShare},
+			clusterQueues: []*kueue.ClusterQueue{partialPreemptionClusterQueue("10")},
+			admitted: []*kueue.Workload{
+				shrinkableIn("standalone", "low", 4, 2, now).Obj(),
+				shrinkableIn("standalone", "high", 6, 2, now).Priority(5).Obj(),
+			},
+			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "4").Obj(),
+			wantTargets: []planTarget{evict("low")},
 		},
 	}
 	for name, tc := range cases {

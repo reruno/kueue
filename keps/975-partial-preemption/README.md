@@ -572,6 +572,7 @@ Beta.
 Enable the `PartialPreemptionPriorityOrder` feature gate to get priority order:
 partial preemption takes from the candidates band by band.
 The gate is Alpha in v0.22, disabled by default, and depends on `PartialPreemption`.
+With the gate on, priority order replaces the shrink and evict passes.
 With the gate off, partial preemption uses the shrink and evict passes above, without a change.
 
 A band is a run of consecutive candidates in the existing order with the same key.
@@ -583,7 +584,8 @@ So a victim of a higher priority shrinks only when the victims of the lower prio
 | Candidates | Band key |
 |---|---|
 | Classical preemption | The candidate group and the effective priority |
-| Fair Sharing | The ClusterQueue and the effective priority, in the order of the shares |
+| Fair Sharing, other ClusterQueues | One band: the borrowed band |
+| Fair Sharing, the preemptor's ClusterQueue | The effective priority |
 | `PreemptionConfig` rules | One band, after all the other candidates |
 
 The classical candidate groups are the groups of the existing order.
@@ -591,22 +593,35 @@ The already evicted candidates come first, then the other candidates.
 In each of the two, the order is: reclaim with a hierarchical advantage, the other ClusterQueues, and the preemptor's ClusterQueue.
 The existing order takes all the candidates of a group before the next group, so a band never mixes two groups.
 
+In Fair Sharing, a candidate of another ClusterQueue exists only while that ClusterQueue borrows.
+The shares, not the priorities, decide between these candidates, so they are all in one band.
+In the preemptor's ClusterQueue, `withinClusterQueue` takes by priority, so each priority is a band.
+The preemptor's ClusterQueue takes part in the order of the shares.
+So a band ends when the order moves between the preemptor's ClusterQueue and the other ClusterQueues,
+or when the priority in the preemptor's ClusterQueue changes.
+
 ##### Steps of priority order
 
-Kueue finds the targets in one walk over the candidates:
+Kueue finds the targets in one walk over the candidates.
+It is the walk of whole eviction, with one more step for each candidate that can shrink:
 
 1. Kueue walks the candidates in the existing order.
    As in whole eviction, Kueue picks each next candidate with the quota usage after the earlier takes.
-2. Each candidate keeps the least it can without a new eviction: its floor if it can shrink,
-   and otherwise what a preemption in progress leaves it.
-3. When the next candidate opens a new band and the preemptor does not fit, Kueue evicts the victims
-   of the complete band one at a time, in the order, until the preemptor fits.
+2. A candidate that can shrink keeps its floor.
+   Kueue evicts a candidate that cannot shrink when it picks it, as in whole eviction.
+   So if no candidate can shrink, the walk is the whole-eviction search, and it finds the same targets.
+   If such an eviction makes the preemptor fit before the band is complete, Kueue undoes the evictions
+   of the band. It shrinks the rest of the band, and then decides the band as in step 3.
+   If no member of the band can shrink, Kueue makes the evictions again, as in whole eviction.
+3. When the next candidate opens a new band and the preemptor does not fit with the shrinks of the band,
+   Kueue evicts the victims of the complete band one at a time, in the order, until the preemptor fits.
 4. An evicted band stays evicted, and Kueue goes on with the next band.
    For Fair Sharing, the evictions change the shares, so Kueue picks the next candidate again.
 5. When the preemptor fits, Kueue takes nothing more.
    The preemptions in progress of the remaining candidates still count.
 6. Fill-back runs as for the shrink and evict passes.
    So a victim of an earlier band that the preemptor does not need comes back.
+   As in whole eviction, the eviction that made the preemptor fit does not come back.
 
 An eviction can make a later victim of the same band invalid.
 For example, it brings the victim's ClusterQueue back within its nominal quota, or Fair Sharing no longer allows the take.
@@ -614,13 +629,13 @@ Before Kueue evicts a victim, it checks the victim again with the check that pic
 After each eviction, it checks the later victims of the band again.
 An invalid victim keeps what it has without a new preemption.
 
-Kueue falls back in two cases:
+Priority order has no fallback.
+If the walk finds no target set that fits, or Fair Sharing rejects the final targets
+(`FairSharingVerifyFinalTargets`), the strategy finds no targets, as in whole eviction.
 
-- If no victim can shrink, Kueue uses the whole-eviction planner.
-- If priority order finds no target set that fits, or Fair Sharing rejects the final targets
-  (`FairSharingVerifyFinalTargets`), Kueue runs the shrink and evict passes.
-
-So priority order is a preference, not a guarantee.
+Step 2 keeps the rule that a band shrinks before it evicts, also for a candidate that cannot shrink.
+Kueue walks the rest of the band only if the `PartialPreemption` feature gate is enabled.
+If no member of the band can shrink, the targets are the targets of whole eviction.
 
 ##### Example of priority order
 
@@ -629,7 +644,7 @@ candidate, the bands are `{L1, L2}` and `{H1}`:
 
 | | Shrink and evict passes | Priority order |
 |---|---|---|
-| Takes | `L1` and `H1` shrink to 2 (4 units). `L1` is evicted (6 units). Fill-back raises `H1` to 3. | `L1` shrinks to 2 (2 units). `H1` opens the next band: `L1` is evicted (4 units), then `L2` (6 units). |
+| Takes | `L1` and `H1` shrink to 2 (4 units). `L1` is evicted (6 units). Fill-back raises `H1` to 3. | `L1` shrinks to 2 (2 units). `L2` cannot shrink, so Kueue evicts it when it picks it (4 units). `H1` opens the next band: `L1` is evicted (6 units). |
 | Result | `L1` evicted, `H1` at 3 | `L1` and `L2` evicted, `H1` whole |
 | Disruption | 1 eviction, and 1 shrink of the higher priority | 2 evictions of the lower priority |
 
@@ -643,9 +658,14 @@ This is the intended trade: the lower priority gives more, so that the higher pr
 - `PriorityBoost`: the bands use the effective priority.
 - Admins may see more evictions than with the shrink and evict passes, as in the example.
   The docs show the trade, and admins choose it with the gate.
-- Admins may expect a guarantee. The docs say that priority order is a preference.
-  The fallback walks the candidates up to two more times.
-- Before Beta, decide whether priority order replaces the shrink and evict passes, and whether it keeps the fallback.
+- Priority order does not keep the promise of [No-fit behavior](#no-fit-behavior):
+  it can leave a preemptor `Pending` that whole eviction admits.
+  For example, if Fair Sharing rejects the final targets of the walk, the strategy finds no targets,
+  also when whole eviction can find other targets.
+  Then the preemptor waits for a later scheduling cycle.
+- Before Beta, decide whether priority order becomes the only algorithm of partial preemption.
+  If it does, Kueue removes the shrink and evict passes, and one walk finds the targets
+  with and without partial preemption.
 - Before Beta, decide how much a Fair Sharing victim shrinks in a band.
   Kueue checks the take at the floor or the eviction, but Fair Sharing can allow a smaller shrink and refuse the shrink to the floor.
   Then Kueue leaves the victim whole and takes from the next band.

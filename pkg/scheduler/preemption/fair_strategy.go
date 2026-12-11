@@ -161,11 +161,8 @@ func fairPreemptionStrategy(
 	candidatesFor := func(wls []*workload.Info) iter.Seq[*Target] {
 		return func(yield func(*Target) bool) { iterateCandidates(wls, yield) }
 	}
-	var bandOpts []strategyOption
-	if features.Enabled(features.PartialPreemptionPriorityOrder) {
-		bands := newFairBands(log, preemptionCtx, fsStrategies)
-		bandOpts = append(bandOpts, withBands(&bandOrder{band: bands.band, isValid: bands.isValid, reoffers: bands.reoffers}))
-	}
+	bands := newFairBands(log, preemptionCtx, fsStrategies)
+	bandOpts := []strategyOption{withBands(&bandOrder{band: bands.band, isValid: bands.isValid, reoffers: bands.reoffers})}
 	return func(yieldStrategy func(PreemptionStrategy) bool) {
 		// The fallback below can still admit the preemptor, so remember the rejection.
 		var fairTargetsRejected bool
@@ -285,16 +282,17 @@ func verifyFairSharingTarget(
 // fairBands splits the Fair Sharing candidates into bands for partial
 // preemption.
 //
-// The band of a candidate is its ClusterQueue and its priority. The iterator
-// takes the next candidate from the ClusterQueue with the highest share. In a
-// ClusterQueue it takes the candidate of the lowest priority that the fair
-// sharing strategy allows. So a band ends when the share order moves to
-// another ClusterQueue, or when the priority in the ClusterQueue changes. The
-// evictions of a band change the shares, so the iterator chooses the first
-// candidate of the next band again after them (reoffer). The preemptor's own
-// ClusterQueue takes part in the share order like the other ClusterQueues, so
-// its candidates form bands of the same kind. The candidates of
-// PreemptionConfig rules come after the iterator, in one band.
+// The candidates of the other ClusterQueues are borrowed quota, and the share
+// order, not the priority, decides between them. So they are in one band.
+// In the preemptor's ClusterQueue, withinClusterQueue takes by priority, so
+// the band of a candidate there is its priority. The iterator takes the next
+// candidate from the ClusterQueue with the highest share, and the preemptor's
+// ClusterQueue takes part in that order. So a band ends when the iterator
+// moves between the preemptor's ClusterQueue and the other ClusterQueues, or
+// when the priority in the preemptor's ClusterQueue changes. The evictions of
+// a band change the shares, so the iterator chooses the first candidate of the
+// next band again after them (reoffer). The candidates of PreemptionConfig
+// rules come after the iterator, in one band.
 type fairBands struct {
 	log          logr.Logger
 	pCtx         *preemptionCtx
@@ -312,10 +310,14 @@ func newFairBands(log logr.Logger, pCtx *preemptionCtx, strategies []fairsharing
 
 // band returns the band of the candidate.
 func (b *fairBands) band(t *Target) bandKey {
-	if t.Reason == kueue.ConfigurablePreemptionReason {
+	switch {
+	case t.Reason == kueue.ConfigurablePreemptionReason:
 		return bandKey{segment: -1}
+	case t.WorkloadInfo.ClusterQueue == b.pCtx.preemptorCQ.Name:
+		return bandKey{inClusterQueue: true, priority: priority.EffectivePriority(b.log, t.WorkloadInfo.Obj)}
+	default:
+		return bandKey{}
 	}
-	return bandKey{clusterQueue: t.WorkloadInfo.ClusterQueue, priority: priority.EffectivePriority(b.log, t.WorkloadInfo.Obj)}
 }
 
 // isValid tells whether the strategy may still evict the candidate, in the
@@ -334,7 +336,7 @@ func (b *fairBands) isValid(t *Target) bool {
 	return valid
 }
 
-// reoffer puts the candidate back into its ClusterQueue if the band pass asks
+// reoffer puts the candidate back into its ClusterQueue if the band walk asks
 // the iterator to choose it again.
 func reoffer(preemptionCtx *preemptionCtx, candCQ *fairsharing.TargetClusterQueue, candWl *workload.Info) {
 	if preemptionCtx.shrinkingPlan.reofferRequested() {
@@ -465,14 +467,13 @@ func iterateWithSecondFsStrategy(
 				return false
 			}
 			reoffer(preemptionCtx, candCQ, candWl)
-			// In the shrink pass and in the band pass, the candidate is not
-			// evicted when it is offered: it shrinks, or stays as it is if it
-			// cannot shrink. Its ClusterQueue may still be above the preemptor
-			// then, so choose the ClusterQueue again, with the shares as they
-			// are now. PopWorkload took the candidate off the list, and the band
-			// pass asks for a candidate again at most once for each band, so
-			// the loop makes progress.
-			if preemptionCtx.shrinkingPlan != nil {
+			// The walk shrinks the candidate if it can shrink, and evicts it
+			// otherwise. If the candidate is not evicted, its ClusterQueue may
+			// still be above the preemptor, so choose the ClusterQueue again,
+			// with the shares as they are now. PopWorkload took the candidate
+			// off the list, and the walk asks for a candidate again at most
+			// once for each band, so the loop makes progress.
+			if _, kept := candCQ.GetTargetCq().Workloads[workload.Key(candWl.Obj)]; kept {
 				continue
 			}
 		}

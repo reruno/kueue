@@ -105,8 +105,7 @@ type PreemptionStrategy struct {
 	// If nil, any target set that fits is valid. It returns whether the target set is valid
 	// and an optional failure reason.
 	verify func(targets []*Target) (bool, string)
-	// bands splits the candidates into bands for partial preemption. If nil,
-	// partial preemption shrinks all the candidates before it evicts any of them.
+	// bands splits the candidates into bands for partial preemption.
 	bands *bandOrder
 	// targetsByKey indexes candidates yielded via Candidates() by their workload key.
 	targetsByKey map[workload.Reference]*Target
@@ -246,10 +245,11 @@ type preemptionCtx struct {
 	frsNeedPreemption        sets.Set[resources.FlavorResource]
 	configurableEvaluator    *configurable.PreemptionEvaluator
 	nodeFeasibilityEvaluator simulator.NodeFeasibilityEvaluator
-	// shrinkingPlan is the plan whose shrink pass or band pass is walking the
+	// shrinkingPlan is the plan whose shrink pass or band walk goes over the
 	// candidates of a strategy right now, nil otherwise. A candidate that the
-	// strategy offers to that pass is not evicted when the strategy offers it:
-	// it shrinks, or stays as it is if it cannot shrink.
+	// strategy offers to the shrink pass is not evicted when the strategy
+	// offers it: it shrinks, or stays as it is if it cannot shrink. The band
+	// walk evicts a candidate that cannot shrink when the strategy offers it.
 	shrinkingPlan *partialPlan
 }
 
@@ -681,7 +681,7 @@ type preemptionAttemptOpts struct {
 // With partial preemption, a partialPlan first makes room by shrinking victims.
 func (p *Preemptor) getTargets(ctx context.Context, strategies iter.Seq[PreemptionStrategy]) []*Target {
 	for strategy := range strategies {
-		if targets := strategy.searchTargets(ctx, newPartialPlan(strategy)); len(targets) > 0 {
+		if targets := strategy.searchTargetsV2(ctx); len(targets) > 0 {
 			return targets
 		}
 	}
@@ -692,19 +692,6 @@ func (p *Preemptor) getTargets(ctx context.Context, strategies iter.Seq[Preempti
 // searchTargets restores the snapshot before returning. A nil plan uses the
 // original whole-eviction algorithm.
 func (ps *PreemptionStrategy) searchTargets(ctx context.Context, plan *partialPlan) []*Target {
-	if plan != nil && ps.bands != nil {
-		if planned := plan.bandPass(ctx); planned != nil {
-			return planned
-		}
-		if plan.done {
-			// No victim can shrink: search without partial preemption.
-			plan = nil
-		} else {
-			// The bands do not help. Search as without them, with a plan that
-			// does not remember the victims of the bands.
-			plan = newPartialPlan(*ps)
-		}
-	}
 	if planned := plan.shrinkPass(ctx); planned != nil {
 		return planned
 	}
@@ -727,6 +714,96 @@ func (ps *PreemptionStrategy) searchTargets(ctx context.Context, plan *partialPl
 	}
 	restoreSnapshot(ps.pCtx.snapshot, targets)
 	return nil
+}
+
+// searchTargetsV2 is searchTargets with partial preemption in priority order.
+// It walks the candidates once, and takes from each candidate when the strategy
+// offers it:
+//
+//   - A candidate that cannot shrink is evicted, as in searchTargets. So if no
+//     candidate can shrink, searchTargetsV2 finds the targets of searchTargets.
+//     If such an eviction makes the workload fit before the band is complete,
+//     the walk undoes it (undoEvictions): a later member of the band can
+//     shrink in its place, and a band shrinks before it evicts.
+//   - A candidate that can shrink keeps its floor. If the workload does not fit
+//     when the band of the candidate is complete, the members of the band are
+//     evicted in the order of the walk (endBand). So the walk takes from a band
+//     only when the earlier bands give all they can.
+//
+// It returns the targets to evict and to shrink, and nil if there are none. It
+// restores the snapshot before returning.
+func (ps *PreemptionStrategy) searchTargetsV2(ctx context.Context) []*Target {
+	plan := &partialPlan{strategy: *ps, byKey: make(map[workload.Reference]*victim)}
+	defer plan.restore()
+	ps.pCtx.shrinkingPlan = plan
+	var b band
+	fits := false
+	for candidate := range ps.candidates {
+		v := plan.observe(candidate)
+		if fits {
+			// A shrink in progress of a later candidate makes room too, and
+			// fillBack gives it back to the victims.
+			plan.setKeep(v, v.shrinkInProgress())
+			continue
+		}
+		next := ps.bands.band(candidate)
+		if len(b.members) > 0 && next != b.key {
+			// v opens the next band. Put it back, so that only the members of
+			// the complete band are evicted.
+			plan.setKeep(v, v.inProgress())
+			if fits = plan.endBand(ctx, &b); fits {
+				plan.setKeep(v, v.shrinkInProgress())
+				continue
+			}
+			b = band{}
+			// The strategy chose v before the evictions. Let it choose again
+			// in the snapshot as it is now. It removes the candidate from the
+			// snapshot again, so v must be whole in it.
+			if reoffers := ps.bands.reoffers; reoffers != nil && reoffers(candidate) && v.keep == keepAll {
+				plan.reoffer = true
+				continue
+			}
+			// The evictions can bring the ClusterQueue of v back within its
+			// nominal quota.
+			if !ps.bands.isValid(candidate) {
+				continue
+			}
+		}
+		b.key = next
+		b.members = append(b.members, v)
+		if b.undone != nil {
+			// The workload fits with the evictions that the walk undid. The
+			// rest of the band shrinks before the band evicts anything.
+			plan.setKeep(v, v.shrunk())
+			continue
+		}
+		if v.canShrink() {
+			plan.setKeep(v, v.floor())
+		} else {
+			plan.setKeep(v, keepNone)
+		}
+		if fits = plan.fits(ctx); fits && v.keep == keepNone {
+			plan.lastEviction = v
+		}
+		if fits && plan.undoEvictions(&b) {
+			fits = false
+			continue
+		}
+		if fits && !slices.ContainsFunc(plan.victims, (*victim).canShrink) {
+			// Usual preemption: stop at the first fit, as searchTargets does.
+			// The shrinks in progress of later candidates help only to give
+			// back what partial preemption took.
+			break
+		}
+	}
+	ps.pCtx.shrinkingPlan = nil
+	if !fits && !plan.endBand(ctx, &b) {
+		return nil
+	}
+	// The fill-back of searchTargets for the evictions comes first, then
+	// buildTargets fills back the shrinks.
+	plan.fillBackEvictions(ctx)
+	return plan.buildTargets(ctx)
 }
 
 // accepts tells whether the targets satisfy the invariants of the strategy, and

@@ -1053,11 +1053,12 @@ const (
 	// owner: @reruno
 	// issue: https://github.com/kubernetes-sigs/kueue/issues/975
 	//
-	// PartialPreemptionPriorityOrder makes classical partial preemption take from
-	// the candidates band by band. A band is the consecutive candidates of the
-	// preemption order with the same priority, of the same kind. Partial
-	// preemption shrinks and then evicts the candidates of a band before it
-	// takes from the next band.
+	// PartialPreemptionPriorityOrder makes partial preemption take from the
+	// candidates band by band, for classical preemption and for Fair Sharing. A
+	// band is the consecutive candidates of the preemption order with the same
+	// priority, of the same kind. Partial preemption shrinks the candidates of a
+	// band, and evicts them if that is not enough, before it takes from the next
+	// band. It replaces the shrink and evict passes of PartialPreemption.
 	PartialPreemptionPriorityOrder featuregate.Feature = "PartialPreemptionPriorityOrder"
 
 	// owner: @jigisha620

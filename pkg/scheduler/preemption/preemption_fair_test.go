@@ -738,6 +738,51 @@ func TestFairPreemptions(t *testing.T) {
 			wantPreempted: sets.New(targetKeyReason("/a-high", kueue.InCohortReclamationReason)),
 			runs:          100,
 		},
+		// x, e1 and y are taken in this order, and the workload fits after y. The
+		// fill-back can give back only one of x and e1. It tries them in the
+		// reverse order, so e1, whose eviction is in progress, is not a target.
+		"the fill-back gives back an eviction in progress in the reverse order": {
+			clusterQueues: baseCQs,
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("x", "").Request(corev1.ResourceCPU, "1.5").Priority(0).SimpleReserveQuota("a", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("y", "").Request(corev1.ResourceCPU, "2").Priority(1).SimpleReserveQuota("a", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("a-rest", "").Request(corev1.ResourceCPU, "1.5").Priority(2).SimpleReserveQuota("a", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("e1", "").Request(corev1.ResourceCPU, "1").Priority(0).SimpleReserveQuota("b", "default", now).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadEvicted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadEvictedByPreemption,
+						LastTransitionTime: metav1.NewTime(now),
+					}).Obj(),
+				*utiltestingapi.MakeWorkload("b-rest", "").Request(corev1.ResourceCPU, "3").Priority(2).SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			incoming:      utiltestingapi.MakeWorkload("c_incoming", "").Request(corev1.ResourceCPU, "3").Obj(),
+			targetCQ:      "c",
+			wantPreempted: sets.New(targetKeyReason("/x", kueue.InCohortReclamationReason), targetKeyReason("/y", kueue.InCohortReclamationReason)),
+		},
+		"priority order on: the fill-back gives back an eviction in progress in the reverse order": {
+			clusterQueues: baseCQs,
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("x", "").Request(corev1.ResourceCPU, "1.5").Priority(0).SimpleReserveQuota("a", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("y", "").Request(corev1.ResourceCPU, "2").Priority(1).SimpleReserveQuota("a", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("a-rest", "").Request(corev1.ResourceCPU, "1.5").Priority(2).SimpleReserveQuota("a", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("e1", "").Request(corev1.ResourceCPU, "1").Priority(0).SimpleReserveQuota("b", "default", now).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadEvicted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadEvictedByPreemption,
+						LastTransitionTime: metav1.NewTime(now),
+					}).Obj(),
+				*utiltestingapi.MakeWorkload("b-rest", "").Request(corev1.ResourceCPU, "3").Priority(2).SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			incoming: utiltestingapi.MakeWorkload("c_incoming", "").Request(corev1.ResourceCPU, "3").Obj(),
+			targetCQ: "c",
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption:              true,
+				features.PartialPreemptionPriorityOrder: true,
+			},
+			wantPreempted: sets.New(targetKeyReason("/x", kueue.InCohortReclamationReason), targetKeyReason("/y", kueue.InCohortReclamationReason)),
+		},
 		"can preempt within cluster queue when no cohort": {
 			clusterQueues: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue("a").

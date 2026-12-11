@@ -59,12 +59,8 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 		preemptor.clock,
 		policy.CandidatesOrdering,
 	)
-	var bands *classicalBands
-	var strategyOpts []strategyOption
-	if features.Enabled(features.PartialPreemptionPriorityOrder) {
-		bands = &classicalBands{log: log, segments: make(map[workload.Reference]classical.Segment)}
-		strategyOpts = append(strategyOpts, withBands(&bandOrder{band: bands.band, isValid: bands.isValid}))
-	}
+	bands := &classicalBands{log: log, segments: make(map[workload.Reference]classical.Segment)}
+	strategyOpts := []strategyOption{withBands(&bandOrder{band: bands.band, isValid: bands.isValid})}
 	var attemptPossibleOpts []preemptionAttemptOpts
 	borrowWithinCohortForbidden, _ := classical.IsBorrowingWithinCohortForbidden(preemptionCtx.preemptorCQ)
 	// We have three types of candidates:
