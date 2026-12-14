@@ -35,7 +35,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/fairsharing"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	"sigs.k8s.io/kueue/pkg/util/logging"
-	"sigs.k8s.io/kueue/pkg/util/priority"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
@@ -161,8 +160,6 @@ func fairPreemptionStrategy(
 	candidatesFor := func(wls []*workload.Info) iter.Seq[*Target] {
 		return func(yield func(*Target) bool) { iterateCandidates(wls, yield) }
 	}
-	bands := newFairBands(log, preemptionCtx, fsStrategies)
-	bandOpts := []strategyOption{withBands(&bandOrder{band: bands.band, isValid: bands.isValid, reoffers: bands.reoffers})}
 	return func(yieldStrategy func(PreemptionStrategy) bool) {
 		// The fallback below can still admit the preemptor, so remember the rejection.
 		var fairTargetsRejected bool
@@ -173,8 +170,7 @@ func fairPreemptionStrategy(
 			}
 			return valid, reason
 		})
-		opts := append([]strategyOption{verify}, bandOpts...)
-		if !yieldStrategy(newPreemptionStrategy(candidatesFor(candidateWls), allowBorrowing, preemptionCtx, opts...)) {
+		if !yieldStrategy(newPreemptionStrategy(candidatesFor(candidateWls), allowBorrowing, preemptionCtx, verify)) {
 			return
 		}
 		if !features.Enabled(features.FairSharingPreemptWithinClusterQueueFallback) || !fairTargetsRejected {
@@ -203,7 +199,7 @@ func fairPreemptionStrategy(
 				"candidates", workload.References(ownCandidates))
 		}
 		// The fallback is the same search, with the same check, over the preemptor's own candidates.
-		yieldStrategy(newPreemptionStrategy(candidatesFor(ownCandidates), allowBorrowing, preemptionCtx, opts...))
+		yieldStrategy(newPreemptionStrategy(candidatesFor(ownCandidates), allowBorrowing, preemptionCtx, verify))
 	}
 }
 
@@ -279,78 +275,6 @@ func verifyFairSharingTarget(
 	return false, reason
 }
 
-// fairBands splits the Fair Sharing candidates into bands for partial
-// preemption.
-//
-// The candidates of the other ClusterQueues are borrowed quota, and the share
-// order, not the priority, decides between them. So they are in one band.
-// In the preemptor's ClusterQueue, withinClusterQueue takes by priority, so
-// the band of a candidate there is its priority. The iterator takes the next
-// candidate from the ClusterQueue with the highest share, and the preemptor's
-// ClusterQueue takes part in that order. So a band ends when the iterator
-// moves between the preemptor's ClusterQueue and the other ClusterQueues, or
-// when the priority in the preemptor's ClusterQueue changes. The evictions of
-// a band change the shares, so the iterator chooses the first candidate of the
-// next band again after them (reoffer). The candidates of PreemptionConfig
-// rules come after the iterator, in one band.
-type fairBands struct {
-	log          logr.Logger
-	pCtx         *preemptionCtx
-	strategies   []fairsharing.Strategy
-	requestedFrs sets.Set[resources.FlavorResource]
-}
-
-func newFairBands(log logr.Logger, pCtx *preemptionCtx, strategies []fairsharing.Strategy) *fairBands {
-	bands := &fairBands{log: log, pCtx: pCtx, strategies: strategies}
-	if features.Enabled(features.FairSharingPreemptWithinNominal) {
-		bands.requestedFrs = requestedFlavorResources(pCtx)
-	}
-	return bands
-}
-
-// band returns the band of the candidate.
-func (b *fairBands) band(t *Target) bandKey {
-	switch {
-	case t.Reason == kueue.ConfigurablePreemptionReason:
-		return bandKey{segment: -1}
-	case t.WorkloadInfo.ClusterQueue == b.pCtx.preemptorCQ.Name:
-		return bandKey{inClusterQueue: true, priority: priority.EffectivePriority(b.log, t.WorkloadInfo.Obj)}
-	default:
-		return bandKey{}
-	}
-}
-
-// isValid tells whether the strategy may still evict the candidate, in the
-// snapshot as it is now. It makes the decision of verifyFairSharingTarget for
-// the candidate alone: it removes the candidate from its ClusterQueue, and
-// adds the usage of the incoming workload, as the iterator does when it offers
-// a candidate. A candidate of the preemptor's ClusterQueue or of a
-// PreemptionConfig rule is always valid, and a nominal claim is valid while
-// the preemptor stays within its nominal quota.
-func (b *fairBands) isValid(t *Target) bool {
-	revertTarget := t.WorkloadCq.SimulateUsageRemoval(t.WorkloadInfo.Usage())
-	defer revertTarget()
-	revertPreemptor := b.pCtx.preemptorCQ.SimulateUsageAddition(b.pCtx.workloadUsage)
-	defer revertPreemptor()
-	valid, _ := verifyFairSharingTarget(b.pCtx, t, b.strategies, b.requestedFrs)
-	return valid
-}
-
-// reoffer puts the candidate back into its ClusterQueue if the band walk asks
-// the iterator to choose it again.
-func reoffer(preemptionCtx *preemptionCtx, candCQ *fairsharing.TargetClusterQueue, candWl *workload.Info) {
-	if preemptionCtx.shrinkingPlan.reofferRequested() {
-		candCQ.PushWorkload(candWl)
-	}
-}
-
-// reoffers tells whether the iterator chooses the candidate again when the band
-// pass asks for it. The iterator does it for its own candidates, not for the
-// candidates of PreemptionConfig rules.
-func (b *fairBands) reoffers(t *Target) bool {
-	return t.Reason != kueue.ConfigurablePreemptionReason
-}
-
 func noCandidates(preemptionCtx *preemptionCtx, candidates []*workload.Info) bool {
 	// TODO(#15893): remove the configurable candidates phase from the Fair Sharing
 	// algorithm once ConfigurablePreemption covers Fair Sharing and the two become
@@ -383,7 +307,6 @@ func iterateWithFirstFsStrategy(
 			if !yield(&Target{WorkloadInfo: candWl, Reason: kueue.InClusterQueueReason, WorkloadCq: candCQ.GetTargetCq()}) {
 				return
 			}
-			reoffer(preemptionCtx, candCQ, candWl)
 			continue
 		}
 
@@ -393,7 +316,6 @@ func iterateWithFirstFsStrategy(
 			if !yield(&Target{WorkloadInfo: candWl, Reason: kueue.InCohortReclamationReason, WorkloadCq: candCQ.GetTargetCq()}) {
 				return
 			}
-			reoffer(preemptionCtx, candCQ, candWl)
 			continue
 		}
 
@@ -425,7 +347,6 @@ func iterateWithFirstFsStrategy(
 					strategyLog.flush()
 					return
 				}
-				reoffer(preemptionCtx, candCQ, candWl)
 				// Might need to pick a different CQ due to changing values.
 				break
 			} else {
@@ -466,14 +387,12 @@ func iterateWithSecondFsStrategy(
 			if !yield(&Target{WorkloadInfo: candWl, Reason: kueue.InCohortFairSharingReason, WorkloadCq: candCQ.GetTargetCq()}) {
 				return false
 			}
-			reoffer(preemptionCtx, candCQ, candWl)
-			// The walk shrinks the candidate if it can shrink, and evicts it
-			// otherwise. If the candidate is not evicted, its ClusterQueue may
-			// still be above the preemptor, so choose the ClusterQueue again,
-			// with the shares as they are now. PopWorkload took the candidate
-			// off the list, and the walk asks for a candidate again at most
-			// once for each band, so the loop makes progress.
-			if _, kept := candCQ.GetTargetCq().Workloads[workload.Key(candWl.Obj)]; kept {
+			// In the shrink pass the candidate is not evicted: it shrinks, or stays
+			// as it is if it cannot shrink. Its ClusterQueue may still be above the
+			// preemptor then, so choose the ClusterQueue again, with the shares as
+			// they are now. PopWorkload took the candidate off the list, so the
+			// loop makes progress.
+			if preemptionCtx.shrinkingPlan != nil {
 				continue
 			}
 		}

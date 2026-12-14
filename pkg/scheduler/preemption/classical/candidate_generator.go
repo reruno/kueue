@@ -39,28 +39,9 @@ type CandidateIterator interface {
 	NoCandidateFromOtherQueues() bool
 	NoCandidateForHierarchicalReclaim() bool
 	Reset()
-	Next(borrow bool) (*workload.Info, string, Segment)
-}
-
-// Segment is the segment of the candidate order in which an iterator found a
-// candidate.
-type Segment struct {
-	// Index is the position of the segment in the order of the iterator.
-	Index int
-	// cq is the ClusterQueue of the candidate, nil for the ClusterQueue of the
-	// preemptor.
-	cq                *schdcache.ClusterQueueSnapshot
-	lca               *schdcache.CohortSnapshot
-	frsNeedPreemption sets.Set[resources.FlavorResource]
-}
-
-// IsValid tells whether a candidate of the segment is still valid in the
-// snapshot as it is now. It does the check that the iterator does on the
-// snapshot when it offers a candidate: a candidate of another ClusterQueue is
-// valid while its ClusterQueue, and each cohort between it and the lca,
-// borrow.
-func (s Segment) IsValid() bool {
-	return s.cq == nil || !isAnyNodeBelowAncestorWithinNominal(s.cq, s.lca, s.frsNeedPreemption)
+	// Next returns the next valid candidate, the reason for its eviction, and
+	// the index of its segment in the order of the iterator.
+	Next(borrow bool) (*workload.Info, string, int)
 }
 
 type candidateIterator struct {
@@ -88,7 +69,8 @@ type candidateElem struct {
 	// candidates above priority threshold cannot be preempted if at the same time
 	// cq would borrow from other queues/cohorts
 	preemptionVariant preemptionVariant
-	// segment is the index of the segment of the candidate in the order.
+	// segment is the index of the segment of the candidate in the order of the
+	// iterator.
 	segment int
 }
 
@@ -175,37 +157,33 @@ func newCandidateIterator(
 }
 
 // Next allows to iterate over the ordered sequence of candidates, with the reason
-// for eviction and the segment returned together with a candidate.
-func (c *candidateIterator) Next(borrow bool) (*workload.Info, string, Segment) {
+// for eviction and the index of the segment returned together with a candidate.
+func (c *candidateIterator) Next(borrow bool) (*workload.Info, string, int) {
 	if c.runIndex >= len(c.candidates) {
-		return nil, "", Segment{}
+		return nil, "", 0
 	}
 	candidate := c.candidates[c.runIndex]
 	c.runIndex++
-	segment := c.segment(candidate)
-	if !c.candidateIsValid(candidate, segment, borrow) {
+	if !c.candidateIsValid(candidate, borrow) {
 		return c.Next(borrow)
 	}
-	return candidate.wl, candidate.preemptionVariant.PreemptionReason(), segment
-}
-
-// segment returns the segment of the candidate.
-func (c *candidateIterator) segment(candidate *candidateElem) Segment {
-	segment := Segment{Index: candidate.segment, lca: candidate.lca, frsNeedPreemption: c.frsNeedPreemption}
-	if c.hierarchicalReclaimCtx.Cq.Name != candidate.wl.ClusterQueue {
-		segment.cq = c.snapshot.ClusterQueue(candidate.wl.ClusterQueue)
-	}
-	return segment
+	return candidate.wl, candidate.preemptionVariant.PreemptionReason(), candidate.segment
 }
 
 // candidateIsValid checks if candidate is valid,
 // as eg. some candidates can only be considered without borrowing
 // Also, preemption of candidates might invalidate other candidates
-func (c *candidateIterator) candidateIsValid(candidate *candidateElem, segment Segment, borrow bool) bool {
+func (c *candidateIterator) candidateIsValid(candidate *candidateElem, borrow bool) bool {
+	if c.hierarchicalReclaimCtx.Cq.Name == candidate.wl.ClusterQueue {
+		return true
+	}
 	if borrow && candidate.preemptionVariant == ReclaimWithoutBorrowing {
 		return false
 	}
-	return segment.IsValid()
+	cq := c.snapshot.ClusterQueue(candidate.wl.ClusterQueue)
+	// The candidate cannot be preempted once its ClusterQueue, or a cohort
+	// between it and the lca, is back within its nominal quota.
+	return !isAnyNodeBelowAncestorWithinNominal(cq, candidate.lca, c.frsNeedPreemption)
 }
 
 // isAnyNodeBelowAncestorWithinNominal tells whether cq, or a cohort between cq

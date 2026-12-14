@@ -33,7 +33,7 @@ import (
 
 type candidateIterator interface {
 	Reset()
-	Next(borrow bool) (candidate *workload.Info, evictReason string, segment classical.Segment)
+	Next(borrow bool) (candidate *workload.Info, evictReason string, segment int)
 }
 
 // classicalPreemptionStrategy implements a heuristic to find a minimal set of Workloads
@@ -59,8 +59,8 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 		preemptor.clock,
 		policy.CandidatesOrdering,
 	)
-	bands := &classicalBands{log: log, segments: make(map[workload.Reference]classical.Segment)}
-	strategyOpts := []strategyOption{withBands(&bandOrder{band: bands.band, isValid: bands.isValid})}
+	bands := &classicalBands{log: log, segments: make(map[workload.Reference]int)}
+	strategyOpts := []strategyOption{withBands(bands.band)}
 	var attemptPossibleOpts []preemptionAttemptOpts
 	borrowWithinCohortForbidden, _ := classical.IsBorrowingWithinCohortForbidden(preemptionCtx.preemptorCQ)
 	// We have three types of candidates:
@@ -123,12 +123,12 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 type classicalBands struct {
 	log logr.Logger
 	// segments are the segments of the candidates that the iterator offered.
-	segments map[workload.Reference]classical.Segment
+	segments map[workload.Reference]int
 }
 
 // remember records the segment of a candidate that the iterator offered. It
 // does nothing if b is nil.
-func (b *classicalBands) remember(wl *workload.Info, segment classical.Segment) {
+func (b *classicalBands) remember(wl *workload.Info, segment int) {
 	if b == nil {
 		return
 	}
@@ -141,14 +141,7 @@ func (b *classicalBands) band(t *Target) bandKey {
 	if t.Reason == kueue.ConfigurablePreemptionReason {
 		return bandKey{segment: -1}
 	}
-	return bandKey{segment: b.segments[workload.Key(t.WorkloadInfo.Obj)].Index, priority: priority.EffectivePriority(b.log, t.WorkloadInfo.Obj)}
-}
-
-// isValid tells whether the candidate is still valid in the snapshot as it is
-// now, with the check of the iterator. A rule of a PreemptionConfig selects its
-// candidates, so they are always valid.
-func (b *classicalBands) isValid(t *Target) bool {
-	return t.Reason == kueue.ConfigurablePreemptionReason || b.segments[workload.Key(t.WorkloadInfo.Obj)].IsValid()
+	return bandKey{segment: b.segments[workload.Key(t.WorkloadInfo.Obj)], priority: priority.EffectivePriority(b.log, t.WorkloadInfo.Obj)}
 }
 
 func iterateOverCandidates(

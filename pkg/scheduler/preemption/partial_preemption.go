@@ -28,6 +28,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
@@ -99,17 +100,6 @@ func (v *victim) inProgress() int32 {
 	return keepAll
 }
 
-// shrinkInProgress is what the victim keeps once a shrink that is already in
-// progress is done, and keepAll if no shrink is in progress. An eviction in
-// progress does not count: searchTargets stops at the first fit and does not
-// see it either.
-func (v *victim) shrinkInProgress() int32 {
-	if !v.canShrink() {
-		return keepAll
-	}
-	return v.inProgress()
-}
-
 // shrunk is the least that the victim keeps without a new eviction.
 func (v *victim) shrunk() int32 {
 	if v.canShrink() {
@@ -140,10 +130,6 @@ func (v *victim) shrunk() int32 {
 //
 // Then it fills back what the workload does not need, starting with what
 // disrupts the victims most (fillBack).
-//
-// searchTargetsV2 uses the plan in place of the two steps: it takes from the
-// candidates band by band, so a higher band shrinks only when the lower bands
-// are evicted.
 type partialPlan struct {
 	strategy PreemptionStrategy
 	// victims are the memorized candidates, in the order in which the strategy
@@ -154,12 +140,6 @@ type partialPlan struct {
 	byKey map[workload.Reference]*victim
 	// done tells that the plan has nothing to try: no victim can shrink.
 	done bool
-	// reoffer tells that searchTargetsV2 asks the strategy to choose its last
-	// candidate again.
-	reoffer bool
-	// lastEviction is the eviction that made the workload fit in
-	// searchTargetsV2. As in searchTargets, fillBack does not give it back.
-	lastEviction *victim
 }
 
 // newPartialPlan returns the plan for the strategy, nil if the PartialPreemption
@@ -169,6 +149,98 @@ func newPartialPlan(strategy PreemptionStrategy) *partialPlan {
 		return nil
 	}
 	return &partialPlan{strategy: strategy, byKey: make(map[workload.Reference]*victim)}
+}
+
+// bandKey identifies a band: a run of consecutive candidates of a strategy that
+// partial preemption takes from before the candidates that follow them. Each
+// strategy fills the fields that its order uses.
+type bandKey struct {
+	// segment is the segment of the classical candidate iterator. It is -1 for
+	// the candidates of PreemptionConfig rules.
+	segment  int
+	priority int64
+}
+
+// takeBand takes from the candidates of one complete band, and returns the
+// targets with what it took, and whether the workload fits then.
+//
+// The strategy offered the band as the whole-eviction search does: each
+// candidate removed whole. So each candidate is valid with the earlier
+// candidates of the band evicted, and stays valid when they only shrink.
+// takeBand puts the band back, and then:
+//
+//  1. shrinks each candidate that can shrink to its floor, in the order of the
+//     band, until the workload fits;
+//  2. if that is not enough, evicts the candidates in the order of the band,
+//     until the workload fits.
+//
+// If the workload does not fit, the whole band is evicted, so the snapshot is
+// as the strategy left it. If no candidate can shrink, step 2 takes the
+// targets of the whole-eviction search. An eviction moves to the end of the
+// targets: the fill-back never gives back the eviction that made the workload
+// fit.
+func (ps *PreemptionStrategy) takeBand(ctx context.Context, targets, band []*Target) ([]*Target, bool) {
+	snapshot := ps.pCtx.snapshot
+	fits := func() bool { return workloadFits(ctx, ps.pCtx, ps.allowBorrowing) }
+	for _, candidate := range band {
+		snapshot.AddWorkload(candidate.WorkloadInfo)
+	}
+	for _, candidate := range band {
+		podSet := shrinkablePodSet(candidate)
+		if podSet == "" {
+			continue
+		}
+		floor, _ := workload.PreemptionMinRetainedCount(candidate.WorkloadInfo.Obj, podSet)
+		snapshot.RemoveWorkload(candidate.WorkloadInfo)
+		setShrink(snapshot, candidate, podSet, floor)
+		targets = append(targets, candidate)
+		if fits() {
+			return targets, true
+		}
+	}
+	for _, candidate := range band {
+		if pp := candidate.PartialPreemption; pp != nil {
+			snapshot.RemoveWorkload(pp.ReducedInfo)
+			candidate.PartialPreemption = nil
+			targets = slices.DeleteFunc(targets, func(t *Target) bool { return t == candidate })
+		} else {
+			snapshot.RemoveWorkload(candidate.WorkloadInfo)
+		}
+		targets = append(targets, candidate)
+		if fits() {
+			return targets, true
+		}
+	}
+	return targets, false
+}
+
+// setShrink makes the target a shrink of podSet to count, and puts what the
+// victim keeps into the snapshot. The victim must not be in the snapshot.
+func setShrink(snapshot *schdcache.Snapshot, t *Target, podSet kueue.PodSetReference, count int32) {
+	reduced := reducedInfoForPartialPreemption(t.WorkloadInfo, podSet, count)
+	snapshot.AddWorkload(reduced)
+	t.PartialPreemption = &policy.PartialPreemptionTarget{PodSet: podSet, RetainedCount: count, ReducedInfo: reduced}
+}
+
+// raiseShrink raises the count of a shrink to the largest count that still
+// fits. The workload fits with the shrink as it is, and not with the victim
+// whole.
+func raiseShrink(snapshot *schdcache.Snapshot, t *Target, fits func() bool) {
+	pp := t.PartialPreemption
+	tooMany := podSetRequestCount(t.WorkloadInfo, pp.PodSet)
+	for pp.RetainedCount+1 < tooMany {
+		count := pp.RetainedCount + (tooMany-pp.RetainedCount)/2
+		snapshot.RemoveWorkload(pp.ReducedInfo)
+		setShrink(snapshot, t, pp.PodSet, count)
+		if fits() {
+			pp = t.PartialPreemption
+			continue
+		}
+		snapshot.RemoveWorkload(t.PartialPreemption.ReducedInfo)
+		snapshot.AddWorkload(pp.ReducedInfo)
+		t.PartialPreemption = pp
+		tooMany = count
+	}
 }
 
 // shrinkPass walks the candidates and returns the targets that make the workload
@@ -194,147 +266,6 @@ func (p *partialPlan) shrinkPass(ctx context.Context) []*Target {
 		return nil
 	}
 	return p.buildTargets(ctx)
-}
-
-// bandKey identifies a band: a run of consecutive candidates of a strategy that
-// partial preemption takes from before the candidates that follow them. Each
-// strategy fills the fields that its order uses.
-type bandKey struct {
-	// segment is the segment of the classical candidate iterator. It is -1 for
-	// the candidates of PreemptionConfig rules.
-	segment int
-	// inClusterQueue tells that a Fair Sharing candidate is in the
-	// preemptor's ClusterQueue.
-	inClusterQueue bool
-	priority       int64
-}
-
-// bandOrder splits the candidates of a strategy into bands for searchTargetsV2.
-type bandOrder struct {
-	// band returns the band of a candidate.
-	band func(*Target) bandKey
-	// isValid tells whether the strategy may still take from a candidate that
-	// it offered, in the snapshot as it is now, with the candidate whole in it.
-	isValid func(*Target) bool
-	// reoffers tells whether the strategy chooses a candidate again when the
-	// plan asks for it (see reofferRequested). A strategy whose order changes
-	// with the snapshot needs it: it chose the candidate before the evictions
-	// of a band. If nil, the strategy never chooses a candidate again.
-	reoffers func(*Target) bool
-}
-
-// reofferRequested tells whether searchTargetsV2 asks the strategy to choose the
-// candidate that it offered last again, and clears the request. The strategy
-// puts the candidate back and chooses again in the snapshot as it is now. A
-// nil plan asks for nothing.
-func (p *partialPlan) reofferRequested() bool {
-	if p == nil || !p.reoffer {
-		return false
-	}
-	p.reoffer = false
-	return true
-}
-
-// evictBand evicts the members of a complete band one at a time, in the order
-// in which the strategy offered them, until the workload fits. It tells whether
-// the workload fits.
-//
-// The strategy checked each member when it offered it, while the earlier
-// members only shrank. An eviction can bring a ClusterQueue back within its
-// nominal quota, and then the other members of that ClusterQueue are no
-// longer valid victims. So evictBand checks each member again before it evicts
-// it, and after each eviction it checks the members that follow.
-func (p *partialPlan) evictBand(ctx context.Context, band []*victim) bool {
-	for i, v := range band {
-		// A victim that keeps nothing gives all it has already.
-		if v.keep == keepNone || !p.keepIfValid(v, keepNone) {
-			continue
-		}
-		for _, later := range band[i+1:] {
-			if later.keep != keepNone {
-				p.keepIfValid(later, later.keep)
-			}
-		}
-		if p.fits(ctx) {
-			return true
-		}
-	}
-	return false
-}
-
-// band is the band that searchTargetsV2 takes from now.
-type band struct {
-	key     bandKey
-	members []*victim
-	// undone are the members that cannot shrink and that the walk evicted, if
-	// the walk undid their evictions (see undoEvictions).
-	undone []*victim
-	// undoneAt is the count of members when the walk undid the evictions.
-	undoneAt int
-	// lastEviction is the eviction that made the workload fit before the undo.
-	lastEviction *victim
-}
-
-// undoEvictions puts back, whole, the members of the band that cannot shrink
-// and that the walk evicted, when the workload fits before the band is
-// complete. Then the walk shrinks the rest of the band before the band evicts
-// anything, and endBand decides the band. It tells whether it undid an
-// eviction.
-func (p *partialPlan) undoEvictions(b *band) bool {
-	if !features.Enabled(features.PartialPreemption) {
-		// No member can shrink: the walk stops at the first fit, as
-		// searchTargets does.
-		return false
-	}
-	for _, v := range b.members {
-		if v.keep == keepNone && !v.canShrink() && v.inProgress() != keepNone {
-			b.undone = append(b.undone, v)
-			p.setKeep(v, v.inProgress())
-		}
-	}
-	if b.undone == nil {
-		return false
-	}
-	b.undoneAt = len(b.members)
-	b.lastEviction, p.lastEviction = p.lastEviction, nil
-	return true
-}
-
-// endBand decides a complete band, and tells whether the workload fits. If the
-// walk did not undo an eviction of the band, the workload does not fit, and
-// the members are evicted (evictBand). Else the band is decided with all its
-// members shrunk: the workload fits with the shrinks alone, or the members are
-// evicted in the order of the walk. If no member can shrink, the evictions are
-// made again, as searchTargets makes them.
-func (p *partialPlan) endBand(ctx context.Context, b *band) bool {
-	if b.undone == nil {
-		return p.evictBand(ctx, b.members)
-	}
-	if !slices.ContainsFunc(b.members, (*victim).canShrink) {
-		for _, v := range b.undone {
-			p.setKeep(v, keepNone)
-		}
-		for _, v := range b.members[b.undoneAt:] {
-			p.setKeep(v, v.shrinkInProgress())
-		}
-		p.lastEviction = b.lastEviction
-		return true
-	}
-	return p.fits(ctx) || p.evictBand(ctx, b.members)
-}
-
-// keepIfValid sets what the victim keeps: the given count if the strategy still
-// finds it a valid victim, and what it keeps without a new preemption
-// otherwise. It tells whether the victim is valid. The strategy checks the victim as a whole, as
-// it checks a candidate before it offers it.
-func (p *partialPlan) keepIfValid(v *victim, keep int32) bool {
-	p.setKeep(v, keepAll)
-	valid := p.strategy.bands.isValid(v.target)
-	if !valid {
-		keep = v.inProgress()
-	}
-	p.setKeep(v, keep)
-	return valid
 }
 
 // walkOrder returns a copy of the candidates that the search without partial
@@ -411,7 +342,7 @@ func (p *partialPlan) observe(candidate *Target) *victim {
 // may shrink, empty if it may not shrink the candidate.
 func shrinkablePodSet(candidate *Target) kueue.PodSetReference {
 	// Victims selected by a PreemptionConfig rule are evicted whole.
-	if !features.Enabled(features.PartialPreemption) || candidate.Reason == kueue.ConfigurablePreemptionReason {
+	if candidate.Reason == kueue.ConfigurablePreemptionReason {
 		return ""
 	}
 	podSet, _ := workload.PartialPreemptionPodSet(candidate.WorkloadInfo.Obj, candidate.WorkloadInfo.TotalRequests)
@@ -476,7 +407,7 @@ func (p *partialPlan) fillBack(ctx context.Context) {
 	}
 	// B. A victim that the plan evicted is not evicted.
 	for _, v := range slices.Backward(p.victims) {
-		if v.keep == keepNone && v != p.lastEviction {
+		if v.keep == keepNone {
 			tryKeep(v, v.inProgress())
 		}
 	}
@@ -499,21 +430,6 @@ func (p *partialPlan) fillBack(ctx context.Context) {
 	for _, v := range slices.Backward(p.victims) {
 		if v.keep == v.inProgress() {
 			tryKeep(v, keepAll)
-		}
-	}
-}
-
-// fillBackEvictions gives back the victims that cannot shrink and that the
-// walk evicted, as fillBackWorkloads does in searchTargets: whole, in the
-// reverse order, except the eviction that made the workload fit.
-func (p *partialPlan) fillBackEvictions(ctx context.Context) {
-	for _, v := range slices.Backward(p.victims) {
-		if v.keep != keepNone || v.canShrink() || v == p.lastEviction {
-			continue
-		}
-		p.setKeep(v, keepAll)
-		if !p.fits(ctx) {
-			p.setKeep(v, keepNone)
 		}
 	}
 }
